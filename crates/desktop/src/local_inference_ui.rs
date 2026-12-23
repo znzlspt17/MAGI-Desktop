@@ -183,7 +183,7 @@ mod tests {
                 }
                 _ => None,
             })
-            .last()
+            .next_back()
             .unwrap();
         frame(
             &mut app,

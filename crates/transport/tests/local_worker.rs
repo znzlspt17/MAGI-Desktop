@@ -122,18 +122,29 @@ async fn evaluation_preserves_token_input_sampling_and_raw_output() {
     let (worker_read, mut worker_write) = tokio::io::split(worker);
     let task = tokio::spawn(async move {
         let mut input = BufReader::new(worker_read);
-        worker_write.write_all(b"{\"type\":\"ready\"}\n").await.unwrap();
+        worker_write
+            .write_all(b"{\"type\":\"ready\"}\n")
+            .await
+            .unwrap();
         let mut line = String::new();
         input.read_line(&mut line).await.unwrap();
         let request: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(request["tokens"], serde_json::json!([2, 105, 42]));
         assert_eq!(request["enable_thinking"], true);
-        assert_eq!(request["sampling"], serde_json::json!({"temperature":1.0,"top_k":64,"top_p":0.95,"seed":42}));
+        assert_eq!(
+            request["sampling"],
+            serde_json::json!({"temperature":1.0,"top_k":64,"top_p":0.95,"seed":42})
+        );
         assert!(request.get("prompt").is_none());
         worker_write.write_all(b"{\"type\":\"result\",\"request_id\":\"r1\",\"text\":\"answer\",\"raw_text\":\"<thought>answer\",\"stop_reason\":\"eog\",\"token_ids\":[42],\"prompt_token_count\":3,\"ttft_seconds\":0.1,\"decode_tps\":null,\"generation_seconds\":0.1,\"gpu_peak_bytes\":10}\n").await.unwrap();
     });
     let mut session = Session::connect(read, write).await.unwrap();
-    session.generate_evaluation("r1", &[2, 105, 42], 262_140).await.unwrap();
-    assert!(matches!(session.next_event().await.unwrap(), Event::Result { raw_text: Some(raw), stop_reason: Some(stop), .. } if raw == "<thought>answer" && stop == "eog"));
+    session
+        .generate_evaluation("r1", &[2, 105, 42], 262_140)
+        .await
+        .unwrap();
+    assert!(
+        matches!(session.next_event().await.unwrap(), Event::Result { raw_text: Some(raw), stop_reason: Some(stop), .. } if raw == "<thought>answer" && stop == "eog")
+    );
     task.await.unwrap();
 }

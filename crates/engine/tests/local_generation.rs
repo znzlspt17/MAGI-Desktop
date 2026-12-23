@@ -3,6 +3,28 @@ use engine::Engine;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn evaluation_is_explicitly_unavailable_via_engine_commands() {
+    let root = std::env::temp_dir().join(format!("magi-local-evaluation-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let engine = Arc::new(Engine::open(&root.join("state.redb")).unwrap());
+    let response = engine
+        .handle_async(Request {
+            id: "eval".into(),
+            command: Command::StartLocalEvaluation {
+                project_id: "missing".into(),
+                request_id: "r".into(),
+                tokens: vec![1],
+                max_new_tokens: 1,
+            },
+        })
+        .await;
+    assert_eq!(
+        response.result.unwrap_err(),
+        "local evaluation is unavailable over IPC"
+    );
+}
+
+#[tokio::test]
 async fn local_request_rejects_unknown_project_without_starting_worker() {
     let root = std::env::temp_dir().join(format!("magi-local-generation-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

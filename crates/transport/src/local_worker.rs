@@ -131,11 +131,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         Ok(())
     }
 
-    pub async fn generate_evaluation(&mut self, id: &str, tokens: &[u32], max_tokens: u32) -> Result<()> {
+    pub async fn generate_evaluation(
+        &mut self,
+        id: &str,
+        tokens: &[u32],
+        max_tokens: u32,
+    ) -> Result<()> {
         if self.failed || self.active.is_some() {
             bail!("inference worker is unavailable or busy");
         }
-        if id.is_empty() || tokens.is_empty() || max_tokens == 0
+        if id.is_empty()
+            || tokens.is_empty()
+            || max_tokens == 0
             || tokens.len().saturating_add(max_tokens as usize) >= 262_144
         {
             bail!("invalid inference evaluation request");
@@ -632,6 +639,42 @@ fn worker_command_with_layout(executable: &Path, model: &Path, profile: RuntimeP
         command.env("PUTARE_TOKEN_TIMING_PATH", path);
     }
     command
+}
+
+impl Worker {
+    pub async fn start(executable: &Path, model: &Path) -> Result<Self> {
+        if !executable.is_absolute() || !model.is_absolute() {
+            bail!("inference worker and model paths must be absolute");
+        }
+        let mut command = worker_command(executable, model);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let mut child = command.spawn().context("inference worker launch failed")?;
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("worker input unavailable"))?;
+        let output = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("worker output unavailable"))?;
+        let session = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            Session::connect(output, input),
+        )
+        .await
+        .context("inference worker startup timed out")??;
+        Ok(Self { child, session })
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
 }
 
 #[cfg(test)]
@@ -2326,41 +2369,5 @@ mod worker_command_tests {
         ] {
             assert_eq!(vars.get(name), Some(&None), "{name} must not be inherited");
         }
-    }
-}
-
-impl Worker {
-    pub async fn start(executable: &Path, model: &Path) -> Result<Self> {
-        if !executable.is_absolute() || !model.is_absolute() {
-            bail!("inference worker and model paths must be absolute");
-        }
-        let mut command = worker_command(executable, model);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
-        let mut child = command.spawn().context("inference worker launch failed")?;
-        let input = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("worker input unavailable"))?;
-        let output = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("worker output unavailable"))?;
-        let session = tokio::time::timeout(
-            std::time::Duration::from_secs(300),
-            Session::connect(output, input),
-        )
-        .await
-        .context("inference worker startup timed out")??;
-        Ok(Self { child, session })
-    }
-
-    pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
     }
 }

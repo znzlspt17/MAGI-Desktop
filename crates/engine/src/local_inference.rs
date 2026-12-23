@@ -70,8 +70,12 @@ impl Manager {
             || id.is_empty()
             || id.len() > 128
             || (prompt.is_some() == tokens.is_some())
-            || prompt.as_ref().is_some_and(|p| p.trim().is_empty() || p.len() > MAX_TEXT)
-            || tokens.as_ref().is_some_and(|t| t.is_empty() || t.len().saturating_add(max_tokens as usize) >= 262_144)
+            || prompt
+                .as_ref()
+                .is_some_and(|p| p.trim().is_empty() || p.len() > MAX_TEXT)
+            || tokens.as_ref().is_some_and(|t| {
+                t.is_empty() || t.len().saturating_add(max_tokens as usize) >= 262_144
+            })
             || max_tokens == 0
             || (tokens.is_none() && max_tokens > 4096)
             || !model.is_absolute()
@@ -253,7 +257,14 @@ impl Manager {
             .get(project)
             .filter(|s| s.request_id == id)
             .ok_or("local generation not found")?;
-        serde_json::to_value(snapshot).map_err(|_| "local generation serialization failed".into())
+        let serialized = serde_json::to_vec(snapshot)
+            .map_err(|_| "local generation serialization failed".to_owned())?;
+        // 응답 envelope와 요청 ID에 여유를 남긴다.
+        if serialized.len() > 7 * 1024 * 1024 {
+            return Err("local generation snapshot exceeds IPC limit".into());
+        }
+        serde_json::from_slice(&serialized)
+            .map_err(|_| "local generation serialization failed".into())
     }
 
     pub fn cancel(&self, project: &str, id: &str) -> Result<(), String> {
@@ -277,6 +288,38 @@ impl Manager {
 mod tests {
     use super::*;
     use std::{io::Write, sync::OnceLock, time::Duration};
+
+    #[test]
+    fn oversized_snapshot_returns_explicit_error() {
+        let manager = Manager::default();
+        manager.state.lock().unwrap().snapshots.insert(
+            "p".into(),
+            Snapshot {
+                request_id: "r".into(),
+                status: "completed".into(),
+                text: "x".repeat(8 * 1024 * 1024),
+                token_ids: vec![],
+                raw_text: None,
+                stop_reason: None,
+                sampling: None,
+                enable_thinking: None,
+                context_size: None,
+                max_new_tokens: None,
+                error: None,
+                ttft_seconds: None,
+                decode_tps: None,
+                gpu_peak_bytes: None,
+                prompt_token_count: None,
+                generation_seconds: None,
+                engine_ttft_seconds: None,
+                engine_decode_tps: None,
+            },
+        );
+        assert_eq!(
+            manager.snapshot("p", "r").unwrap_err(),
+            "local generation snapshot exceeds IPC limit"
+        );
+    }
 
     fn fixture() -> PathBuf {
         static EXE: OnceLock<PathBuf> = OnceLock::new();
@@ -342,8 +385,20 @@ fn main() {
     async fn evaluation_retains_thought_and_actual_sampling() {
         let executable = fixture();
         let model = executable.parent().unwrap().join("evaluation.log");
-        let manager = Manager { executable: Some(executable), ..Default::default() };
-        manager.start("eval".into(), "r".into(), model, None, Some(vec![2, 105, 42]), 262_140).unwrap();
+        let manager = Manager {
+            executable: Some(executable),
+            ..Default::default()
+        };
+        manager
+            .start(
+                "eval".into(),
+                "r".into(),
+                model,
+                None,
+                Some(vec![2, 105, 42]),
+                262_140,
+            )
+            .unwrap();
         let result = until(&manager, "eval", "completed").await;
         assert_eq!(result["raw_text"], "<thought>안녕");
         assert_eq!(result["stop_reason"], "eog");
@@ -357,10 +412,25 @@ fn main() {
     async fn evaluation_rejects_mismatched_worker_sampling() {
         let executable = fixture();
         let model = executable.parent().unwrap().join("badattest.log");
-        let manager = Manager { executable: Some(executable), ..Default::default() };
-        manager.start("bad".into(), "r".into(), model, None, Some(vec![2, 105, 42]), 262_140).unwrap();
+        let manager = Manager {
+            executable: Some(executable),
+            ..Default::default()
+        };
+        manager
+            .start(
+                "bad".into(),
+                "r".into(),
+                model,
+                None,
+                Some(vec![2, 105, 42]),
+                262_140,
+            )
+            .unwrap();
         let result = until(&manager, "bad", "failed").await;
-        assert!(result["error"].as_str().unwrap().contains("stream and result differ"));
+        assert!(result["error"]
+            .as_str()
+            .unwrap()
+            .contains("stream and result differ"));
     }
 
     #[tokio::test]
@@ -373,7 +443,14 @@ fn main() {
         };
         for _ in 0..2 {
             manager
-                .start("p".into(), "r".into(), model.clone(), Some("hi".into()), None, 32)
+                .start(
+                    "p".into(),
+                    "r".into(),
+                    model.clone(),
+                    Some("hi".into()),
+                    None,
+                    32,
+                )
                 .unwrap();
             let snapshot = until(&manager, "p", "completed").await;
             assert_eq!(snapshot["text"], "안녕");
@@ -393,7 +470,14 @@ fn main() {
             ..Default::default()
         };
         manager
-            .start("p".into(), "r".into(), model.clone(), Some("hi".into()), None, 32)
+            .start(
+                "p".into(),
+                "r".into(),
+                model.clone(),
+                Some("hi".into()),
+                None,
+                32,
+            )
             .unwrap();
         until(&manager, "p", "generating").await;
         manager.cancel("p", "r").unwrap();
@@ -418,7 +502,14 @@ fn main() {
         };
         for _ in 0..2 {
             manager
-                .start("p".into(), "r".into(), model.clone(), Some("hi".into()), None, 32)
+                .start(
+                    "p".into(),
+                    "r".into(),
+                    model.clone(),
+                    Some("hi".into()),
+                    None,
+                    32,
+                )
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -488,7 +579,14 @@ fn main() {
             ..Default::default()
         };
         manager
-            .start("p".into(), "r".into(), slow.clone(), Some("hi".into()), None, 32)
+            .start(
+                "p".into(),
+                "r".into(),
+                slow.clone(),
+                Some("hi".into()),
+                None,
+                32,
+            )
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while !slow.exists() {
