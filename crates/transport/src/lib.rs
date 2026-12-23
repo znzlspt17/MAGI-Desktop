@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Context, Result};
+pub mod local_worker;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -9,7 +10,7 @@ struct Envelope<T> {
     version: u32,
     payload: T,
 }
-const MAX_FRAME: usize = 8 * 1024 * 1024;
+const MAX_FRAME: usize = 192 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(windows)]

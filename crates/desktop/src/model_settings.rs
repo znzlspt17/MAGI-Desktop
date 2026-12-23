@@ -109,7 +109,7 @@ pub(crate) fn render(
     ui.label("최대 컨텍스트 토큰 (선택)");
     ui.text_edit_singleline(&mut form.context);
     if form.provider == "local" {
-        ui.label("로컬 모델 추론은 아직 사용할 수 없습니다.");
+        ui.label("로컬 모델은 저장된 GGUF 경로로 직접 실행합니다. 자율 에이전트의 도구 호출은 아직 지원하지 않습니다.");
     }
     if ui
         .add_enabled(!pending, egui::Button::new("모델 설정 저장"))

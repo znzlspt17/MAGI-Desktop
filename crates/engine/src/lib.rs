@@ -10,6 +10,7 @@ mod completion;
 mod evidence;
 mod knowledge_indexing;
 mod knowledge_text;
+mod local_inference;
 mod mcp_connections;
 mod mcp_oauth;
 mod mcp_policy;
@@ -32,6 +33,7 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const SCHEMA_VERSION: u64 = 1;
 
 pub struct Engine {
+    local_inference: local_inference::Manager,
     indexing: std::sync::Mutex<knowledge_indexing::IndexState>,
     db: storage::StorageSlot,
     run_root: std::path::PathBuf,
@@ -132,6 +134,7 @@ impl Engine {
         };
         let startup_pending = completions.blocked();
         Ok(Self {
+            local_inference: local_inference::Manager::default(),
             indexing: std::sync::Mutex::new(knowledge_indexing::IndexState::default()),
             db,
             run_root: parent,
@@ -181,6 +184,60 @@ impl Engine {
     // 2026-11-15: redb의 동기 I/O가 비동기 실행기를 막지 않도록 전용 작업 영역에서 실행한다.
     pub async fn handle_async(self: Arc<Self>, request: Request) -> Response {
         let request_id = request.id.clone();
+        let local_start = match &request.command {
+            Command::StartLocalGeneration {project_id,request_id,prompt,max_new_tokens} =>
+                Some((project_id.clone(),request_id.clone(),Some(prompt.clone()),None,*max_new_tokens)),
+            Command::StartLocalEvaluation {project_id,request_id,tokens,max_new_tokens} =>
+                Some((project_id.clone(),request_id.clone(),None,Some(tokens.clone()),*max_new_tokens)),
+            _ => None,
+        };
+        if let Some((project_id, local_id, prompt, tokens, max_new_tokens)) = local_start {
+            let engine = Arc::clone(&self);
+            let id_for_lookup = project_id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                engine.execute(Command::GetProject { project_id: id_for_lookup })
+            })
+            .await
+            .map_err(|_| "project lookup failed".to_owned())
+            .and_then(|result| result)
+            .and_then(|response| match response {
+                ResponseData::Project(project) => project.model_settings
+                    .ok_or_else(|| "configure a local model first".to_owned()),
+                _ => Err("invalid project response".into()),
+            })
+            .and_then(|settings| {
+                if settings.provider != "local" { return Err("selected provider is not local".into()); }
+                self.local_inference.start(project_id, local_id, settings.model.into(), prompt, tokens, max_new_tokens)
+            })
+            .map(|_| ResponseData::Empty);
+            return Response { id: request_id, result };
+        }
+        if let Command::GetLocalGeneration {
+            project_id,
+            request_id: local_id,
+        } = &request.command
+        {
+            return Response {
+                id: request_id,
+                result: self
+                    .local_inference
+                    .snapshot(project_id, local_id)
+                    .map(ResponseData::Data),
+            };
+        }
+        if let Command::CancelLocalGeneration {
+            project_id,
+            request_id: local_id,
+        } = &request.command
+        {
+            return Response {
+                id: request_id,
+                result: self
+                    .local_inference
+                    .cancel(project_id, local_id)
+                    .map(|_| ResponseData::Empty),
+            };
+        }
         if matches!(&request.command, Command::CallMcpTool { .. }) {
             return Response {
                 id: request_id,
@@ -750,9 +807,9 @@ impl Engine {
                 message: if self.completions.blocked() {
                     "engine storage recovery pending"
                 } else if cfg!(windows) {
-                    "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume limited to safe checkpoints; local inference unavailable"
+                    "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume limited to safe checkpoints; local agent workflow unavailable; direct local inference requires an installed worker"
                 } else {
-                    "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume and local inference unavailable"
+                    "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume and local agent workflow unavailable; direct local inference requires an installed worker"
                 }.into(),
             }),
             Command::CreateProject { name, path } => {
@@ -1287,9 +1344,9 @@ mod status_guidance_tests {
             ResponseData::Status { message } => assert_eq!(
                 message,
                 if cfg!(windows) {
-                    "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume limited to safe checkpoints; local inference unavailable"
+                    "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume limited to safe checkpoints; local agent workflow unavailable; direct local inference requires an installed worker"
                 } else {
-                    "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume and local inference unavailable"
+                    "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume and local agent workflow unavailable; direct local inference requires an installed worker"
                 }
             ),
             _ => panic!("expected status"),

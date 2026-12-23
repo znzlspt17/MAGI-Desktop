@@ -7,6 +7,18 @@ use std::sync::{
 };
 
 pub enum Kind {
+    LocalStart {
+        project_id: String,
+        request_id: String,
+    },
+    LocalPoll {
+        project_id: String,
+        request_id: String,
+    },
+    LocalCancel {
+        project_id: String,
+        request_id: String,
+    },
     PackageExport {
         project_id: String,
         target: crate::package_export_ui::Target,
@@ -344,6 +356,14 @@ pub fn start(ctx: egui::Context) -> (SyncSender<Work>, Receiver<Reply>, Arc<Atom
     let (tx, rx) = start_with_pipe(ctx, transport::default_pipe_name(), Some(cancel.clone()));
     (tx, rx, cancel)
 }
+pub fn start_existing(
+    ctx: egui::Context,
+    pipe: String,
+) -> (SyncSender<Work>, Receiver<Reply>, Arc<AtomicBool>) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = start_with_pipe(ctx, pipe, None);
+    (tx, rx, cancel)
+}
 fn start_with_pipe(
     ctx: egui::Context,
     pipe: String,
@@ -498,6 +518,17 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn explicit_pipe_does_not_launch_an_engine_when_pipe_is_missing() {
+        let name = format!(r"\\.\pipe\magi-missing-explicit-{}", std::process::id());
+        let (tx, rx, _cancel) = start_existing(egui::Context::default(), name);
+        tx.send(Work::new(Kind::Status, Command::Status)).unwrap();
+        let reply = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(reply.kind, Kind::Status));
+        assert!(reply.result.is_err());
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     #[ignore = "검증 대상 engine.exe 경로를 지정해 실행하는 저장 복구 통합 검사"]
@@ -1527,7 +1558,9 @@ fn route_control_work(
 ) -> Option<Work> {
     let cancellation = matches!(
         &work.command,
-        Command::CancelRun { .. } | Command::CancelKnowledgeIndex { .. }
+        Command::CancelRun { .. }
+            | Command::CancelKnowledgeIndex { .. }
+            | Command::CancelLocalGeneration { .. }
     );
     let urgent = matches!(
         &work.command,
@@ -1537,6 +1570,7 @@ fn route_control_work(
             | Command::GetRun { .. }
             | Command::ListEvents { .. }
             | Command::KnowledgeIndexStatus { .. }
+            | Command::GetLocalGeneration { .. }
     );
     match if cancellation {
         cancel.try_send(work)
