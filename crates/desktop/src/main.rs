@@ -11,6 +11,7 @@ mod decisions_ui;
 mod knowledge_graph_ui;
 mod knowledge_index_ui;
 mod knowledge_text_ui;
+mod local_inference_ui;
 mod manual_mcp_ui;
 mod mcp_connection_ui;
 mod mcp_oauth_ui;
@@ -49,6 +50,7 @@ struct State {
     model_forms: std::collections::HashMap<String, model_settings::Form>,
     model_baselines: std::collections::HashMap<String, model_settings::Form>,
     model_pending: std::collections::HashSet<String>,
+    local_forms: std::collections::HashMap<String, local_inference_ui::LocalForm>,
     credential_forms: std::collections::HashMap<String, model_settings::CredentialForm>,
     credential_pending: std::collections::HashSet<String>,
     spec_poll_at: std::collections::HashMap<String, std::time::Instant>,
@@ -832,6 +834,77 @@ impl App {
         use worker::Kind;
         let is_status = matches!(&reply.kind, Kind::Status);
         match reply.kind {
+            Kind::LocalStart {
+                project_id,
+                request_id,
+            } => {
+                if let Some(form) = self
+                    .state
+                    .local_forms
+                    .get_mut(&project_id)
+                    .filter(|f| f.request_id.as_deref() == Some(&request_id))
+                {
+                    form.pending = false;
+                    match reply.result {
+                        Ok(ResponseData::Empty) => form.poll_at = Some(std::time::Instant::now()),
+                        Ok(_) => {
+                            form.status = "failed".into();
+                            self.state.status = "로컬 생성 응답이 올바르지 않습니다".into();
+                        }
+                        Err(error) => {
+                            form.status = "failed".into();
+                            self.state.status = format!("로컬 생성 실패: {error}");
+                        }
+                    }
+                }
+            }
+            Kind::LocalPoll {
+                project_id,
+                request_id,
+            } => {
+                if let Some(form) = self
+                    .state
+                    .local_forms
+                    .get_mut(&project_id)
+                    .filter(|f| f.request_id.as_deref() == Some(&request_id))
+                {
+                    form.pending = false;
+                    match reply.result {
+                        Ok(ResponseData::Data(snapshot)) => {
+                            form.apply_snapshot(&request_id, snapshot);
+                            if form.active() {
+                                form.poll_at = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(200),
+                                );
+                            }
+                        }
+                        Ok(_) => {
+                            form.status = "failed".into();
+                            self.state.status = "로컬 생성 상태가 올바르지 않습니다".into();
+                        }
+                        Err(error) => {
+                            form.status = "failed".into();
+                            self.state.status = format!("로컬 생성 조회 실패: {error}");
+                        }
+                    }
+                }
+            }
+            Kind::LocalCancel {
+                project_id,
+                request_id,
+            } => {
+                if let Some(_form) = self
+                    .state
+                    .local_forms
+                    .get_mut(&project_id)
+                    .filter(|f| f.request_id.as_deref() == Some(&request_id))
+                {
+                    if let Err(error) = reply.result {
+                        self.state.status = format!("로컬 생성 취소 실패: {error}");
+                    }
+                }
+            }
             Kind::Storage => {
                 self.state.storage.pending_poll = false;
                 let snapshot = match reply.result {
@@ -2173,6 +2246,40 @@ impl App {
         while let Ok(reply) = self.rx.try_recv() {
             self.apply(reply);
         }
+        let local_due: Vec<_> = self
+            .state
+            .local_forms
+            .iter()
+            .filter(|(_, form)| {
+                form.active()
+                    && !form.pending
+                    && form
+                        .poll_at
+                        .is_some_and(|at| at <= std::time::Instant::now())
+            })
+            .filter_map(|(project, form)| {
+                form.request_id
+                    .as_ref()
+                    .map(|id| (project.clone(), id.clone()))
+            })
+            .collect();
+        for (project_id, request_id) in local_due {
+            if self.send(worker::Work::new(
+                worker::Kind::LocalPoll {
+                    project_id: project_id.clone(),
+                    request_id: request_id.clone(),
+                },
+                Command::GetLocalGeneration {
+                    project_id: project_id.clone(),
+                    request_id,
+                },
+            )) {
+                if let Some(form) = self.state.local_forms.get_mut(&project_id) {
+                    form.pending = true;
+                    form.poll_at = None;
+                }
+            }
+        }
         let due: Vec<_> = self
             .state
             .spec_poll_at
@@ -2574,6 +2681,76 @@ impl App {
                                 Err(error) => self.state.status = error,
                             }
                         }
+                        if project
+                            .model_settings
+                            .as_ref()
+                            .is_some_and(|settings| settings.provider == "local")
+                        {
+                            let action = local_inference_ui::render(
+                                ui,
+                                self.state
+                                    .local_forms
+                                    .entry(project.id.clone())
+                                    .or_default(),
+                            );
+                            match action {
+                                Some(local_inference_ui::Action::Start(prompt)) => {
+                                    static NEXT_LOCAL: std::sync::atomic::AtomicU64 =
+                                        std::sync::atomic::AtomicU64::new(1);
+                                    let request_id = format!(
+                                        "{}-{}",
+                                        std::process::id(),
+                                        NEXT_LOCAL
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    );
+                                    if self.send(worker::Work::new(
+                                        worker::Kind::LocalStart {
+                                            project_id: project.id.clone(),
+                                            request_id: request_id.clone(),
+                                        },
+                                        Command::StartLocalGeneration {
+                                            project_id: project.id.clone(),
+                                            request_id: request_id.clone(),
+                                            prompt,
+                                            max_new_tokens: 128,
+                                        },
+                                    )) {
+                                        let form = self
+                                            .state
+                                            .local_forms
+                                            .entry(project.id.clone())
+                                            .or_default();
+                                        form.request_id = Some(request_id);
+                                        form.status = "starting".into();
+                                        form.text.clear();
+                                        form.pending = true;
+                                        form.snapshot = None;
+                                        form.started = Some(std::time::Instant::now());
+                                        form.first_visible_seconds = None;
+                                        form.poll_at = None;
+                                    }
+                                }
+                                Some(local_inference_ui::Action::Cancel(request_id)) => {
+                                    if self.send(worker::Work::new(
+                                        worker::Kind::LocalCancel {
+                                            project_id: project.id.clone(),
+                                            request_id: request_id.clone(),
+                                        },
+                                        Command::CancelLocalGeneration {
+                                            project_id: project.id.clone(),
+                                            request_id,
+                                        },
+                                    )) {
+                                        self.state
+                                            .local_forms
+                                            .entry(project.id.clone())
+                                            .or_default()
+                                            .status = "cancelling".into();
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
                         if let Some(result) = model_settings::credentials(
                             ui,
                             &project,
@@ -2968,11 +3145,33 @@ impl Drop for App {
     }
 }
 
+fn pipe_argument(args: &[String]) -> Result<Option<String>, String> {
+    match args {
+        [] => Ok(None),
+        [flag, pipe]
+            if flag == "--pipe"
+                && pipe.starts_with(r"\\.\pipe\")
+                && pipe.len() > r"\\.\pipe\".len()
+                && !pipe.contains('\0') =>
+        {
+            Ok(Some(pipe.clone()))
+        }
+        _ => Err("usage: desktop [--pipe <local-pipe>]".into()),
+    }
+}
+
 fn main() -> eframe::Result {
+    let pipe = match pipe_argument(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        Ok(pipe) => pipe,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
     eframe::run_native(
         "MAGI Desktop",
         eframe::NativeOptions::default(),
-        Box::new(|cc| {
+        Box::new(move |cc| {
             let font_ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
                 if let Some(path) = std::env::var_os("WINDIR").map(|dir| {
@@ -2996,7 +3195,10 @@ fn main() -> eframe::Result {
                     }
                 }
             });
-            let (tx, rx, cancel_startup) = worker::start(cc.egui_ctx.clone());
+            let (tx, rx, cancel_startup) = match pipe {
+                Some(pipe) => worker::start_existing(cc.egui_ctx.clone(), pipe),
+                None => worker::start(cc.egui_ctx.clone()),
+            };
             let mut app = App {
                 state: State {
                     status: "엔진 연결 중".into(),
@@ -3017,6 +3219,20 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_pipe_argument_requires_a_single_local_pipe_name() {
+        assert_eq!(pipe_argument(&[]).unwrap(), None);
+        assert_eq!(
+            pipe_argument(&["--pipe".into(), r"\\.\pipe\magi-isolated-test".into()])
+                .unwrap()
+                .as_deref(),
+            Some(r"\\.\pipe\magi-isolated-test")
+        );
+        assert!(pipe_argument(&["--pipe".into()]).is_err());
+        assert!(pipe_argument(&["--pipe".into(), r"\\other\pipe\bad".into()]).is_err());
+        assert!(pipe_argument(&["--pipe".into(), r"\\.\pipe\x".into(), "extra".into()]).is_err());
+    }
 
     fn project(id: &str) -> Project {
         serde_json::from_value(serde_json::json!({"id":id,"name":id,"path":"C:/work","draft":{"title":"","scope":[],"requirements":[],"acceptance":[],"mandatory_questions":[],"required_failures":[],"optional_issues":[],"base_revision":""},"draft_hash":"h","approved":null})).unwrap()

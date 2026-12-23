@@ -214,6 +214,26 @@ pub enum Command {
         arguments: serde_json::Value,
     },
     ListProjects,
+    StartLocalGeneration {
+        project_id: String,
+        request_id: String,
+        prompt: String,
+        max_new_tokens: u32,
+    },
+    StartLocalEvaluation {
+        project_id: String,
+        request_id: String,
+        tokens: Vec<u32>,
+        max_new_tokens: u32,
+    },
+    GetLocalGeneration {
+        project_id: String,
+        request_id: String,
+    },
+    CancelLocalGeneration {
+        project_id: String,
+        request_id: String,
+    },
     CreateProject {
         name: String,
         path: String,

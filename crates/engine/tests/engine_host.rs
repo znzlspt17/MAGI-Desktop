@@ -16,9 +16,9 @@ fn status_reports_only_current_engine_capabilities() {
         ResponseData::Status { message } => assert_eq!(
             message,
             if cfg!(windows) {
-                "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume limited to safe checkpoints; local inference unavailable"
+                "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume limited to safe checkpoints; local agent workflow unavailable; direct local inference requires an installed worker"
             } else {
-                "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume and local inference unavailable"
+                "engine ready; worktree preparation, spec generation, agent execution and storage recovery available; agent resume and local agent workflow unavailable; direct local inference requires an installed worker"
             }
         ),
         _ => panic!("expected engine status"),

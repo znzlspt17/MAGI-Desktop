@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Context, Result};
+pub mod local_worker;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -454,6 +455,18 @@ pub use platform::{default_pipe_name, request, request_typed, serve, serve_typed
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn frame_rejects_more_than_eight_mib_before_body() {
+        let (mut writer, mut reader) = tokio::io::duplex(32);
+        writer.write_u32(8 * 1024 * 1024 + 1).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            read_frame::<_, serde_json::Value>(&mut reader),
+        )
+        .await
+        .expect("oversized frame should be rejected before its body");
+        assert!(result.is_err());
+    }
     #[tokio::test]
     async fn rejects_missing_or_unsupported_protocol_version() {
         for bytes in [
